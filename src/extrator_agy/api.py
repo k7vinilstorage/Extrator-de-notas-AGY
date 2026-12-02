@@ -14,24 +14,28 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile, status
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import __version__
+from . import analise as analise_mod
 from .admissao import fluxo as admissao
 from .admissao import informados as informados_admissao
 from .admissao.schema import TIPOS as TIPOS_DOCUMENTO
 from .admissao.docx import DocxInvalido, texto_docx
 from .admissao.texto import MAX_CARACTERES, MAX_CARACTERES_TOTAL
+from . import agy as agy_cli
 from .agy import DADOS_AGY, DICA_LOGIN, MODELO_PADRAO, ErroAgy, consultar_limites, rodar_agy
 from .extracao import Config, processar
 from .faxina import faxinar
+from .modelos import ErroModelos, Modelos
 from .pdf import PdfInvalido
 
 EXTENSOES = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
@@ -57,6 +61,18 @@ MAX_COMPLEMENTOS = int(os.environ.get("EXTRATOR_MAX_COMPLEMENTOS", "5"))
 # Ligada só na imagem Docker: fora dela, os dados do agy são os do usuário.
 FAXINA = os.environ.get("EXTRATOR_FAXINA", "0") != "0"
 
+# O modelo escolhido pelo painel mora no volume do login do agy (/home/app), que sobrevive
+# a recriar o contêiner; o EXTRATOR_MODELO do .env é só o ponto de partida.
+MODELOS = Modelos(os.environ.get("EXTRATOR_MODELO_ARQUIVO", str(Path.home() / "extrator-modelo.json")),
+                  CONFIG.modelo)
+agy_cli.SUBSTITUIR_MODELO = MODELOS.trocar_por_falta
+
+
+def config() -> Config:
+    """A configuração com o modelo de agora (o painel pode tê-lo trocado, ou o serviço, sozinho)."""
+    return replace(CONFIG, modelo=MODELOS.atual())
+
+
 if not TOKEN:
     raise RuntimeError("defina EXTRATOR_API_TOKEN (ex.: openssl rand -hex 32)")
 
@@ -64,6 +80,8 @@ if not TOKEN:
 executor = ThreadPoolExecutor(max_workers=PARALELO, thread_name_prefix="agy")
 lotes: dict[str, dict] = {}
 admissoes: dict[str, dict] = {}
+analises: dict[str, dict] = {}
+ANALISE_TTL_S = 30 * 60
 trava = threading.Lock()
 # Pastas do /tmp com uploads que ainda vão ser lidos: a faxina não pode apagá-las.
 pastas_em_uso: set[Path] = set()
@@ -187,11 +205,11 @@ def saude():
 @app.get("/saude/agy", summary="Faz uma chamada real ao agy para confirmar o login", dependencies=[Depends(autenticar)])
 def saude_agy():
     try:
-        saida = rodar_agy(["--print", "Responda apenas: ok", "--model", CONFIG.modelo, "--disable-slash-commands"],
+        saida = rodar_agy(["--print", "Responda apenas: ok", "--model", MODELOS.atual(), "--disable-slash-commands"],
                           cwd=tempfile.gettempdir(), timeout_s=60, limpar_historico=True)
     except ErroAgy as e:
         raise HTTPException(503, f"agy com erro: {e}") from None
-    return {"status": "ok", "modelo": CONFIG.modelo, "duracao_s": saida.get("duration_seconds")}
+    return {"status": "ok", "modelo": MODELOS.atual(), "duracao_s": saida.get("duration_seconds")}
 
 
 @app.get("/limites", summary="Quanto resta da cota do agy para os modelos Gemini: semanal e de 5 horas",
@@ -208,8 +226,30 @@ def ver_limites():
             raise HTTPException(504, "o agy não respondeu à consulta da cota") from None
     with trava:
         dados, em = limites["dados"], limites["em"]
-    return {"modelo": CONFIG.modelo, **dados,
+    return {"modelo": MODELOS.atual(), "modelo_trocado": MODELOS.trocado(), **dados,
             "consultado_em": datetime.fromtimestamp(em).astimezone().isoformat(timespec="seconds")}
+
+
+@app.get("/modelos", summary="Modelo em uso, os que o agy oferece e a troca automática, se houve",
+         dependencies=[Depends(autenticar)])
+def ver_modelos():
+    try:
+        return MODELOS.estado()
+    except ErroModelos as e:
+        raise HTTPException(503, str(e)) from None
+
+
+@app.put("/modelo", summary="Escolhe o modelo do agy (um da lista de /modelos); vale na próxima leitura",
+         dependencies=[Depends(autenticar)])
+def escolher_modelo(modelo: Annotated[str, Body(embed=True)]):
+    try:
+        MODELOS.escolher(modelo)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except ErroModelos as e:
+        raise HTTPException(503, str(e)) from None
+    log.info("modelo do agy escolhido: %s", MODELOS.atual())
+    return {"atual": MODELOS.atual()}
 
 
 @app.post("/extrair", summary="Extrai uma nota e espera o resultado", dependencies=[Depends(autenticar)])
@@ -218,7 +258,7 @@ async def extrair_nota(arquivo: UploadFile):
     with tempfile.TemporaryDirectory(prefix="extrator-api-") as tmp, em_uso(Path(tmp)):
         caminho = await salvar_upload(arquivo, Path(tmp))
         try:
-            resultado = await asyncio.wrap_future(executor.submit(processar, caminho, CONFIG))
+            resultado = await asyncio.wrap_future(executor.submit(processar, caminho, config()))
         except ErroAgy as e:
             codigo = 503 if str(e).startswith(DICA_LOGIN) else 502
             raise HTTPException(codigo, f"falha no agy: {e}") from None
@@ -231,7 +271,7 @@ def _processar_item(lote: dict, i: int, caminho: Path):
     item = lote["resultados"][i]
     item["status"] = "processando"
     try:
-        r = resposta(item["arquivo"], processar(caminho, CONFIG))
+        r = resposta(item["arquivo"], processar(caminho, config()))
         item |= {k: r[k] for k in ("status", "nota", "problemas", "origem_chave")}
     except Exception as e:  # registra no item para o lote não ficar travado
         item |= {"status": "erro", "erro": str(e)}
@@ -367,7 +407,7 @@ def _finalizar_admissao(adm: dict):
     anterior = adm.pop("_anterior", None)
     try:
         if adm["status"] == "processando":
-            ficha = admissao.concluir(adm["_resultados"], CONFIG, adm["_informados"])
+            ficha = admissao.concluir(adm["_resultados"], config(), adm["_informados"])
             # Para um próximo complemento: as leituras que valeram, sem o arquivo (apagado abaixo).
             adm["_resultados"] = [r | {"_caminho": None} for r in ficha.pop("_leituras")]
             adm |= ficha
@@ -435,7 +475,7 @@ async def criar_admissao(arquivos: Arquivos = None, texto: Texto = None, tipos: 
         shutil.rmtree(diretorio, ignore_errors=True)
         raise
 
-    lista = admissao.tarefas(entradas, texto, CONFIG, anexos)
+    lista = admissao.tarefas(entradas, texto, config(), anexos)
     id_ = uuid.uuid4().hex
     adm = {
         "id": id_,
@@ -540,7 +580,7 @@ async def complementar_admissao(id_: str, arquivos: Arquivos = None, texto: Text
 
     # O nome diz de qual rodada é o arquivo (e não colide com um de antes, como "print-1.png").
     entradas = [(caminho, f"{nome} (complemento {n})", dica) for caminho, nome, dica in entradas]
-    lista = [admissao.com_complemento(t, n) for t in admissao.tarefas(entradas, texto, CONFIG, anexos)]
+    lista = [admissao.com_complemento(t, n) for t in admissao.tarefas(entradas, texto, config(), anexos)]
     novos = [{"arquivo": nome, "status": "pendente", "complemento": n} for _, nome, _ in entradas] \
         + ([{"arquivo": "texto", "status": "pendente", "complemento": n}] if texto else [])
     with trava:
@@ -583,12 +623,122 @@ async def ler_admissao(arquivos: Arquivos = None, texto: Texto = None, tipos: Ti
     agendar_faxina()
     with tempfile.TemporaryDirectory(prefix="extrator-admissao-") as tmp, em_uso(Path(tmp)):
         entradas, texto, anexos = await _receber_admissao(arquivos, dicas, texto, Path(tmp))
-        lista = admissao.tarefas(entradas, texto, CONFIG, anexos)
+        lista = admissao.tarefas(entradas, texto, config(), anexos)
         try:
             resultados = await asyncio.gather(*(asyncio.wrap_future(executor.submit(t)) for t in lista))
         except admissao.SemLogin as e:
             raise HTTPException(503, f"falha no agy: {e}") from None
         # Dentro do with: a releitura de documentos divergentes ainda usa os arquivos.
-        ficha = await asyncio.to_thread(admissao.concluir, list(resultados), CONFIG)
+        ficha = await asyncio.to_thread(admissao.concluir, list(resultados), config())
     ficha.pop("_leituras")
     return {"status": "concluido", **ficha}
+
+
+# --- análises gerenciais (ex.: Balanceamento de atividades) -------------------
+
+def _limpar_analises_vencidas() -> None:
+    agora = time.time()
+    vencidas = [
+        aid for aid, reg in analises.items()
+        if reg["status"] in ("pronto", "erro") and agora - reg["atualizado_em"] > ANALISE_TTL_S
+    ]
+    for aid in vencidas:
+        analises.pop(aid, None)
+
+
+def _rodar_analise(aid: str, tipo: str, contexto: dict, pergunta: str, historico: list[dict]) -> None:
+    inicio = time.monotonic()
+    with trava:
+        reg = analises.get(aid)
+        if reg is None:
+            return
+        reg["status"] = "rodando"
+        reg["atualizado_em"] = time.time()
+    cfg = config()
+    try:
+        resultado = analise_mod.executar(
+            tipo, contexto, pergunta=pergunta, historico=historico,
+            modelo=cfg.modelo, timeout_s=cfg.timeout_s,
+            limpar_historico=cfg.limpar_historico,
+        )
+    except (ErroAgy, ValueError) as exc:
+        with trava:
+            reg = analises.get(aid)
+            if reg is not None:
+                reg["status"] = "erro"
+                reg["erro"] = str(exc)
+                reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+                reg["atualizado_em"] = time.time()
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.exception("analise %s falhou", aid)
+        with trava:
+            reg = analises.get(aid)
+            if reg is not None:
+                reg["status"] = "erro"
+                reg["erro"] = f"falha interna: {exc}"
+                reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+                reg["atualizado_em"] = time.time()
+        return
+    with trava:
+        reg = analises.get(aid)
+        if reg is not None:
+            reg["status"] = "pronto"
+            reg["resultado"] = resultado
+            reg["modelo"] = MODELOS.atual()
+            reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+            reg["atualizado_em"] = time.time()
+
+
+@app.post("/analises", status_code=202, dependencies=[Depends(autenticar)],
+          summary="Enfileira uma análise gerencial com o agy (devolve o id na hora)")
+def criar_analise(corpo: dict = Body(...)):
+    tipo = str(corpo.get("tipo") or "").strip()
+    if tipo not in analise_mod.TIPOS:
+        raise HTTPException(400, f"tipo de análise inválido (use {', '.join(sorted(analise_mod.TIPOS))})")
+    contexto = corpo.get("contexto")
+    if not isinstance(contexto, dict):
+        raise HTTPException(400, "contexto deve ser um objeto JSON")
+    if len(json.dumps(contexto, ensure_ascii=False).encode("utf-8")) > analise_mod.MAX_CONTEXTO_BYTES:
+        raise HTTPException(413, "contexto excede o tamanho máximo permitido")
+    pergunta = str(corpo.get("pergunta") or "").strip()[:analise_mod.MAX_PERGUNTA]
+    historico = corpo.get("historico") if isinstance(corpo.get("historico"), list) else []
+    historico_limpo = [
+        {"pergunta": str(h.get("pergunta") or "")[:600], "resposta": str(h.get("resposta") or "")[:2000]}
+        for h in historico[-analise_mod.MAX_HISTORICO:] if isinstance(h, dict)
+    ]
+
+    agendar_faxina()
+    aid = uuid.uuid4().hex
+    agora = time.time()
+    with trava:
+        _limpar_analises_vencidas()
+        analises[aid] = {
+            "id": aid,
+            "status": "pendente",
+            "resultado": None,
+            "erro": None,
+            "modelo": MODELOS.atual(),
+            "duracao_s": None,
+            "atualizado_em": agora,
+        }
+    executor.submit(_rodar_analise, aid, tipo, contexto, pergunta, historico_limpo)
+    return {"id": aid, "status": "pendente"}
+
+
+@app.get("/analises/{id_}", dependencies=[Depends(autenticar)],
+         summary="Consulta o estado e o resultado de uma análise enfileirada")
+def consultar_analise(id_: str):
+    with trava:
+        _limpar_analises_vencidas()
+        reg = analises.get(id_)
+        if reg is None:
+            raise HTTPException(404, "análise não encontrada (ou expirada)")
+        return {
+            "id": reg["id"],
+            "status": reg["status"],
+            "resultado": reg["resultado"],
+            "erro": reg["erro"],
+            "modelo": reg["modelo"],
+            "duracao_s": reg["duracao_s"],
+        }
