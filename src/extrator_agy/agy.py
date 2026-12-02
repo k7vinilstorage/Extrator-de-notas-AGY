@@ -9,9 +9,10 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from .modelos import ERRO_DE_MODELO, ler_lista
 from .schema import CATEGORIAS, NOTA
 
-MODELO_PADRAO = "Gemini 3.8 Flash (Low)"
+MODELO_PADRAO = "Gemini 4 Neon (Low)"
 
 PROMPT = """\
 Leia {arquivos}: foto ou páginas de um comprovante de gasto no Brasil, seja nota ou cupom fiscal
@@ -43,6 +44,11 @@ class ErroAgy(RuntimeError):
     pass
 
 
+# Quem decide o substituto quando o agy recusa o modelo (a API liga em `Modelos.trocar_por_falta`):
+# recebe o modelo recusado e a lista que o agy mostrou no erro; devolve o novo ou None.
+SUBSTITUIR_MODELO = None
+
+
 def apagar_conversa(conversation_id: str, dados_agy: Path = DADOS_AGY) -> None:
     """Remove o histórico que o agy grava de cada conversa (~1 MB por nota, com a imagem)."""
     if not re.fullmatch(r"[0-9a-f-]{36}", conversation_id or ""):
@@ -56,7 +62,8 @@ def apagar_conversa(conversation_id: str, dados_agy: Path = DADOS_AGY) -> None:
     shutil.rmtree(dados_agy / "brain" / conversation_id, ignore_errors=True)
 
 
-def rodar_agy(args: list[str], cwd: str, timeout_s: int, limpar_historico: bool = False) -> dict:
+def rodar_agy(args: list[str], cwd: str, timeout_s: int, limpar_historico: bool = False,
+              _refeito: bool = False) -> dict:
     """Roda `agy --output-format json` e devolve o resultado de uma resposta bem-sucedida.
 
     Sem login, o agy fica até 60 s esperando o código OAuth; aqui o processo é
@@ -111,6 +118,13 @@ def rodar_agy(args: list[str], cwd: str, timeout_s: int, limpar_historico: bool 
 
     if saida.get("status") != "SUCCESS":
         erro = saida.get("error") or f"status {saida.get('status')}"
+        if ERRO_DE_MODELO in erro and "--model" in args:
+            i = args.index("--model") + 1
+            novo = SUBSTITUIR_MODELO(args[i], ler_lista(erro)) if SUBSTITUIR_MODELO and not _refeito else None
+            if novo and novo != args[i]:
+                return rodar_agy([*args[:i], novo, *args[i + 1:]], cwd, timeout_s, limpar_historico, _refeito=True)
+            erro = (f"o agy não tem mais o modelo {args[i]!r} e não há outro Gemini para pôr no lugar; "
+                    f"escolha um em Administração › Sistema do painel ({erro.splitlines()[0]})")
         if "authentication" in erro.lower() or "sign in" in erro.lower():
             erro = f"{DICA_LOGIN} ({erro})"
         raise ErroAgy(erro)
