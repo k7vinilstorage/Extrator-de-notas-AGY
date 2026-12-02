@@ -81,7 +81,8 @@ Para atualizar o agy, reconstrua a imagem sem cache: `docker compose build --no-
 |---|---|---|
 | `EXTRATOR_API_TOKEN` | — | Obrigatório. Token exigido em `Authorization: Bearer` |
 | `EXTRATOR_PORTA` | `8000` | Porta exposta no host |
-| `EXTRATOR_MODELO` | `Gemini 3.8 Flash (Low)` | Modelo do agy (`docker compose run --rm extrator agy models`) |
+| `EXTRATOR_MODELO` | `Gemini 4 Neon (Low)` | Modelo inicial do agy (`docker compose run --rm extrator agy models`). Depois, quem manda é o `PUT /modelo` (o painel), gravado em `EXTRATOR_MODELO_ARQUIVO` |
+| `EXTRATOR_MODELO_ARQUIVO` | `~/extrator-modelo.json` | Onde fica o modelo escolhido; no Docker, `/home/app`, o volume do login do agy, que sobrevive a recriar o contêiner |
 | `EXTRATOR_PARALELO` | `4` | Chamadas simultâneas ao agy (para `/extrair` e `/lotes` juntos). Cada agy usa ~200 MB de RAM |
 | `EXTRATOR_TIMEOUT` | `90` | Segundos por chamada ao agy |
 | `EXTRATOR_REVISAR` | `1` | Reler notas que falharem na validação (`0` desliga, mais rápido) |
@@ -157,19 +158,47 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/limites
 
 ```json
 {
-  "modelo": "Gemini 3.8 Flash (Low)",
+  "modelo": "Gemini 4 Neon (Low)",
+  "modelo_trocado": null,
   "semanal": { "restante_pct": 44.7, "renova_em": "2026-10-25T20:49:04-03:00" },
   "cinco_horas": { "restante_pct": 91.5, "renova_em": "2026-10-21T19:01:14-03:00" },
   "consultado_em": "2026-10-21T15:10:00-03:00"
 }
 ```
 
-É a cota que o Gemini Flash (Low) consome: a do grupo de modelos Gemini, que todos os Flash e
-Pro dividem, com um limite semanal e um de 5 horas. Vem do `/usage` do agy, que não chama o modelo nem gasta
+É a cota do grupo de modelos Gemini, que todos dividem, com um limite semanal e um de 5 horas. Vem do `/usage` do agy, que não chama o modelo nem gasta
 cota, mas leva de 3 s a mais de 1 min (o serviço de cota do Google às vezes responde 503). Por
 isso a resposta sai de um cache e é atualizada em segundo plano a cada minuto em que há
 consulta; `consultado_em` diz de quando é. Só a primeira chamada, ou uma depois de 15 min sem
 consulta bem-sucedida, espera o agy: use um timeout de cliente de ~2 min.
+
+### `GET /modelos` + `PUT /modelo`: qual modelo do agy usar
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/modelos
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"modelo": "Gemini 4 Carbon (Low)"}' http://localhost:8000/modelo
+```
+
+```json
+{
+  "atual": "Gemini 4 Neon (Low)",
+  "padrao": "Gemini 4 Neon (Low)",
+  "disponiveis": ["Gemini 4 Neon (High)", "Gemini 4 Neon (Low)", "..."],
+  "trocado": null
+}
+```
+
+`disponiveis` é a lista do `agy models` (guardada 10 min). O `PUT` só aceita um modelo dela
+(400 fora da lista, 503 com o agy fora), grava em `EXTRATOR_MODELO_ARQUIVO` e vale na próxima
+leitura, sem reiniciar. Prioridade: o arquivo > `EXTRATOR_MODELO` > o padrão do código.
+
+**Modelo que some**: quando uma atualização do agy tira o modelo em uso, o agy responde
+"invalid model selection" com a lista dos que existem. O serviço troca sozinho pelo Gemini mais
+parecido (o mesmo nível — "Low" continua "Low" —, depois o mesmo nome noutro nível, depois o
+primeiro Gemini; nunca Claude nem Orchestrator), grava a troca em `trocado`
+(`{"de", "para", "em"}`) e refaz a chamada. Escolher um modelo pelo `PUT` apaga o aviso. Sem
+nenhum Gemini na lista, nada é trocado e o erro diz para escolher no painel.
 
 ### `POST /admissoes` + `GET /admissoes/{id}`: documentos de uma admissão
 
