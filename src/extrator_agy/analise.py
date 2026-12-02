@@ -1,4 +1,4 @@
-"""Análises gerenciais com o agy (hoje: Balanceamento de atividades)."""
+"""Análises gerenciais com o agy (Balanceamento de atividades e Rotinas automáticas do Domínio)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .agy import MODELO_PADRAO, ErroAgy, rodar_agy
 
-TIPOS = {"balanceamento", "balanceamento_pergunta"}
+TIPOS = {"balanceamento", "balanceamento_pergunta", "rotinas"}
 MAX_CONTEXTO_BYTES = 200_000
 MAX_PERGUNTA = 600
 MAX_HISTORICO = 6
@@ -42,6 +42,43 @@ SCHEMA_PERGUNTA = {
         "resposta": {"type": "string"},
     },
 }
+
+SCHEMA_ROTINAS = {
+    "type": "object",
+    "required": ["resumo_geral", "departamentos", "prioridades"],
+    "properties": {
+        "resumo_geral": {"type": "string"},
+        "departamentos": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["departamento", "leitura", "ajustar", "implantar", "riscos"],
+                "properties": {
+                    "departamento": {"type": "string"},
+                    "leitura": {"type": "string"},
+                    "ajustar": {"type": "array", "items": {"type": "string"}},
+                    "implantar": {"type": "array", "items": {"type": "string"}},
+                    "riscos": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "prioridades": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+PROMPT_ROTINAS = """\
+Você é um consultor de processos para o diretor de um escritório de contabilidade que usa o sistema Domínio.
+Leia o arquivo {arquivo} com read_file (não rode comandos). Ele traz, por departamento, as rotinas automáticas
+do Domínio que estão rodando, as que estão paradas ou mal configuradas (com o motivo) e as oportunidades medidas
+no banco (trabalho manual repetido que caberia numa rotina), com contagens e exemplos de empresas.
+Escreva em português do Brasil, baseado ESTRITAMENTE no arquivo:
+1. resumo_geral: 2 a 4 frases sobre o uso das rotinas automáticas no escritório.
+2. departamentos: para cada departamento do arquivo, a leitura (1 a 3 frases), o que ajustar nas rotinas
+   existentes (ajustar), o que implantar (implantar, citando a oportunidade e quantas empresas) e os riscos.
+3. prioridades: até 5 passos, do que mais rende para o que menos rende.
+Oportunidade é indício, não certeza: diga que a lista precisa ser conferida antes de virar rotina.
+Nunca invente números, empresas, rotinas ou usuários que não estejam no arquivo e não prometa economia de horas.
+"""
 
 PROMPT_BALANCEAMENTO = """\
 Você é um consultor de gestão operacional para o diretor de um escritório de contabilidade.
@@ -83,6 +120,10 @@ def executar(
         }
         schema = SCHEMA_PERGUNTA
         prompt_base = PROMPT_PERGUNTA
+    elif tipo == "rotinas":
+        conteudo = contexto
+        schema = SCHEMA_ROTINAS
+        prompt_base = PROMPT_ROTINAS
     else:
         conteudo = contexto
         schema = SCHEMA_BALANCEAMENTO
