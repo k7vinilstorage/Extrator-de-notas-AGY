@@ -25,6 +25,7 @@ from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Response,
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import __version__
+from . import analise as analise_mod
 from .admissao import fluxo as admissao
 from .admissao import informados as informados_admissao
 from .admissao.schema import TIPOS as TIPOS_DOCUMENTO
@@ -79,6 +80,8 @@ if not TOKEN:
 executor = ThreadPoolExecutor(max_workers=PARALELO, thread_name_prefix="agy")
 lotes: dict[str, dict] = {}
 admissoes: dict[str, dict] = {}
+analises: dict[str, dict] = {}
+ANALISE_TTL_S = 30 * 60
 trava = threading.Lock()
 # Pastas do /tmp com uploads que ainda vão ser lidos: a faxina não pode apagá-las.
 pastas_em_uso: set[Path] = set()
@@ -629,3 +632,113 @@ async def ler_admissao(arquivos: Arquivos = None, texto: Texto = None, tipos: Ti
         ficha = await asyncio.to_thread(admissao.concluir, list(resultados), config())
     ficha.pop("_leituras")
     return {"status": "concluido", **ficha}
+
+
+# --- análises gerenciais (ex.: Balanceamento de atividades) -------------------
+
+def _limpar_analises_vencidas() -> None:
+    agora = time.time()
+    vencidas = [
+        aid for aid, reg in analises.items()
+        if reg["status"] in ("pronto", "erro") and agora - reg["atualizado_em"] > ANALISE_TTL_S
+    ]
+    for aid in vencidas:
+        analises.pop(aid, None)
+
+
+def _rodar_analise(aid: str, tipo: str, contexto: dict, pergunta: str, historico: list[dict]) -> None:
+    inicio = time.monotonic()
+    with trava:
+        reg = analises.get(aid)
+        if reg is None:
+            return
+        reg["status"] = "rodando"
+        reg["atualizado_em"] = time.time()
+    cfg = config()
+    try:
+        resultado = analise_mod.executar(
+            tipo, contexto, pergunta=pergunta, historico=historico,
+            modelo=cfg.modelo, timeout_s=cfg.timeout_s,
+            limpar_historico=cfg.limpar_historico,
+        )
+    except (ErroAgy, ValueError) as exc:
+        with trava:
+            reg = analises.get(aid)
+            if reg is not None:
+                reg["status"] = "erro"
+                reg["erro"] = str(exc)
+                reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+                reg["atualizado_em"] = time.time()
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.exception("analise %s falhou", aid)
+        with trava:
+            reg = analises.get(aid)
+            if reg is not None:
+                reg["status"] = "erro"
+                reg["erro"] = f"falha interna: {exc}"
+                reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+                reg["atualizado_em"] = time.time()
+        return
+    with trava:
+        reg = analises.get(aid)
+        if reg is not None:
+            reg["status"] = "pronto"
+            reg["resultado"] = resultado
+            reg["modelo"] = MODELOS.atual()
+            reg["duracao_s"] = round(time.monotonic() - inicio, 1)
+            reg["atualizado_em"] = time.time()
+
+
+@app.post("/analises", status_code=202, dependencies=[Depends(autenticar)],
+          summary="Enfileira uma análise gerencial com o agy (devolve o id na hora)")
+def criar_analise(corpo: dict = Body(...)):
+    tipo = str(corpo.get("tipo") or "").strip()
+    if tipo not in analise_mod.TIPOS:
+        raise HTTPException(400, f"tipo de análise inválido (use {', '.join(sorted(analise_mod.TIPOS))})")
+    contexto = corpo.get("contexto")
+    if not isinstance(contexto, dict):
+        raise HTTPException(400, "contexto deve ser um objeto JSON")
+    if len(json.dumps(contexto, ensure_ascii=False).encode("utf-8")) > analise_mod.MAX_CONTEXTO_BYTES:
+        raise HTTPException(413, "contexto excede o tamanho máximo permitido")
+    pergunta = str(corpo.get("pergunta") or "").strip()[:analise_mod.MAX_PERGUNTA]
+    historico = corpo.get("historico") if isinstance(corpo.get("historico"), list) else []
+    historico_limpo = [
+        {"pergunta": str(h.get("pergunta") or "")[:600], "resposta": str(h.get("resposta") or "")[:2000]}
+        for h in historico[-analise_mod.MAX_HISTORICO:] if isinstance(h, dict)
+    ]
+
+    agendar_faxina()
+    aid = uuid.uuid4().hex
+    agora = time.time()
+    with trava:
+        _limpar_analises_vencidas()
+        analises[aid] = {
+            "id": aid,
+            "status": "pendente",
+            "resultado": None,
+            "erro": None,
+            "modelo": MODELOS.atual(),
+            "duracao_s": None,
+            "atualizado_em": agora,
+        }
+    executor.submit(_rodar_analise, aid, tipo, contexto, pergunta, historico_limpo)
+    return {"id": aid, "status": "pendente"}
+
+
+@app.get("/analises/{id_}", dependencies=[Depends(autenticar)],
+         summary="Consulta o estado e o resultado de uma análise enfileirada")
+def consultar_analise(id_: str):
+    with trava:
+        _limpar_analises_vencidas()
+        reg = analises.get(id_)
+        if reg is None:
+            raise HTTPException(404, "análise não encontrada (ou expirada)")
+        return {
+            "id": reg["id"],
+            "status": reg["status"],
+            "resultado": reg["resultado"],
+            "erro": reg["erro"],
+            "modelo": reg["modelo"],
+            "duracao_s": reg["duracao_s"],
+        }
