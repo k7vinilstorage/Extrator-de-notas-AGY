@@ -646,7 +646,8 @@ def _limpar_analises_vencidas() -> None:
         analises.pop(aid, None)
 
 
-def _rodar_analise(aid: str, tipo: str, contexto: dict, pergunta: str, historico: list[dict]) -> None:
+def _rodar_analise(aid: str, tipo: str, contexto: dict, pergunta: str, historico: list[dict],
+                   imagem: bytes | None = None) -> None:
     inicio = time.monotonic()
     with trava:
         reg = analises.get(aid)
@@ -659,7 +660,7 @@ def _rodar_analise(aid: str, tipo: str, contexto: dict, pergunta: str, historico
         resultado = analise_mod.executar(
             tipo, contexto, pergunta=pergunta, historico=historico,
             modelo=cfg.modelo, timeout_s=cfg.timeout_s,
-            limpar_historico=cfg.limpar_historico,
+            limpar_historico=cfg.limpar_historico, imagem=imagem,
         )
     except (ErroAgy, ValueError) as exc:
         with trava:
@@ -707,6 +708,14 @@ def criar_analise(corpo: dict = Body(...)):
         {"pergunta": str(h.get("pergunta") or "")[:600], "resposta": str(h.get("resposta") or "")[:2000]}
         for h in historico[-analise_mod.MAX_HISTORICO:] if isinstance(h, dict)
     ]
+    imagem = None
+    if corpo.get("imagem"):
+        if tipo != "incidente":
+            raise HTTPException(400, "só a análise de incidente recebe imagem")
+        try:
+            imagem = analise_mod.ler_imagem(corpo.get("imagem"))
+        except ValueError as exc:
+            raise HTTPException(413 if "tamanho" in str(exc) else 400, str(exc)) from None
 
     agendar_faxina()
     aid = uuid.uuid4().hex
@@ -722,7 +731,7 @@ def criar_analise(corpo: dict = Body(...)):
             "duracao_s": None,
             "atualizado_em": agora,
         }
-    executor.submit(_rodar_analise, aid, tipo, contexto, pergunta, historico_limpo)
+    executor.submit(_rodar_analise, aid, tipo, contexto, pergunta, historico_limpo, imagem)
     return {"id": aid, "status": "pendente"}
 
 
