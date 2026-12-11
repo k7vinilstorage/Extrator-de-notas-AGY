@@ -245,6 +245,33 @@ que guardar a ficha; senão ela some em `EXTRATOR_ADMISSAO_TTL_MIN`. `POST /admi
 e espera o resultado (de 30 s a alguns minutos). Detalhes, campos e alertas em
 [`docs/ADMISSAO.md`](docs/ADMISSAO.md).
 
+### `POST /contratos/leituras` e `POST /contratos/redacoes`: contratos societários
+
+O painel E1V monta com estas rotas o contrato social de abertura, a alteração contratual, a
+transformação e o distrato. **Aqui não fica nada guardado**: o painel guarda os documentos, a
+ficha e as versões, e cada pedido traz tudo o que precisa. O resultado some depois de
+`EXTRATOR_CONTRATO_TTL_MIN` (30) ou com o `DELETE`.
+
+- `POST /contratos/leituras` (multipart) recebe `arquivos` (fotos, PDF ou .docx, até
+  `EXTRATOR_MAX_ARQUIVOS_CONTRATO`), `texto` e `contexto` (JSON com `tipo_ato`, `catalogo` e
+  `ficha_atual`). O `tipo_ato` é `abertura`, `alteracao`, `transformacao` ou `distrato`, cada
+  item do `catalogo` traz `id`, `nome`, `tipo`, `natureza` e `quando_usar`, e `ficha_atual`
+  carrega os campos que o operador digitou.
+  - Cada arquivo é lido por conta própria. Um .docx vira texto sem passar pelo agy, e um PDF
+    com texto guarda o texto dele.
+  - Uma última chamada junta tudo e devolve `ficha`, `alertas` e `modelos` (até 3 ids do
+    catálogo, com o motivo). Vêm também `leituras` (sem os textos) e `textos` (a íntegra dos
+    atos registrados e dos .docx).
+- `POST /contratos/redacoes` (JSON) recebe `tipo_ato`, `modelo` (blocos numerados
+  `{i, tipo: paragrafo|tabela, texto|linhas}`), `base` (a versão atual, num ajuste), `ficha`,
+  `textos`, `pedido` e `historico`.
+  - Devolve os `blocos` do contrato. Cada um traz `origem`, que é o `i` do bloco do modelo de
+    onde veio: é por ele que o painel copia a formatação do Word. Origem fora do modelo vira
+    `null`.
+  - Vêm também `resumo` (o que mudou) e `pendencias` (o que ficou como `[PENDENTE: …]`).
+- `GET` e `DELETE` em `/contratos/leituras/{id}` e `/contratos/redacoes/{id}`. O `GET` devolve
+  `status` (`processando`, `concluido` ou `erro`), `total`, `concluidos`, `resultado` e `erro`.
+
 ### Erros
 
 | Código | Quando |
