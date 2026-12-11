@@ -262,11 +262,12 @@ ficha e as versões, e cada pedido traz tudo o que precisa. O resultado some dep
   - Uma última chamada junta tudo e devolve `ficha`, `alertas` e `modelos` (até 3 ids do
     catálogo, com o motivo). Vêm também `leituras` (sem os textos) e `textos` (a íntegra dos
     atos registrados e dos .docx).
-- `POST /contratos/redacoes` (JSON) recebe `tipo_ato`, `modelo` (blocos numerados
-  `{i, tipo: paragrafo|tabela, texto|linhas}`), `base` (a versão atual, num ajuste), `ficha`,
-  `textos`, `pedido` e `historico`.
-  - Devolve os `blocos` do contrato. Cada um traz `origem`, que é o `i` do bloco do modelo de
-    onde veio: é por ele que o painel copia a formatação do Word. Origem fora do modelo vira
+- `POST /contratos/redacoes` (JSON) recebe `tipo_ato`, `modelo`, `ajuste`, `ficha`, `textos`,
+  `pedido` e `historico`. O `modelo` são os blocos numerados de partida
+  (`{i, tipo: paragrafo|tabela, texto|linhas}`): o modelo do escritório na primeira versão, ou
+  a versão atual num ajuste, que vem com `ajuste: true` para só o pedido mudar.
+  - Devolve os `blocos` do contrato. Cada um traz `origem`, que é o `i` do bloco de partida de
+    onde veio: é por ele que o painel copia a formatação do Word. Origem fora da partida vira
     `null`.
   - Vêm também `resumo` (o que mudou) e `pendencias` (o que ficou como `[PENDENTE: …]`).
 - `GET` e `DELETE` em `/contratos/leituras/{id}` e `/contratos/redacoes/{id}`. O `GET` devolve

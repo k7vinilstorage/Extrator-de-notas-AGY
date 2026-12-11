@@ -7,9 +7,9 @@ do resultado em memória por algum tempo. Por isso cada pedido traz o que precis
   tem (num complemento). Cada arquivo é lido por conta própria (documentos dos sócios, o
   contrato atual numa alteração) e uma última chamada junta tudo numa ficha, aponta dúvidas e
   escolhe até 3 modelos do catálogo.
-- redação: os blocos do modelo (parágrafos e tabelas, numerados), os blocos da versão atual
-  (num ajuste), a ficha, os textos lidos e o pedido. Volta o contrato em blocos, cada um com o
-  bloco do modelo de onde veio (é por ele que o painel copia a formatação do Word).
+- redação: os blocos de partida (parágrafos e tabelas, numerados: o modelo na primeira versão, a
+  versão atual num ajuste), a ficha, os textos lidos e o pedido. Volta o contrato em blocos, cada
+  um com o bloco de partida de onde veio (é por ele que o painel copia a formatação do Word).
 """
 
 from __future__ import annotations
@@ -168,21 +168,21 @@ Você redige contratos societários para um escritório de contabilidade no Bras
 (não rode comandos) o arquivo {arquivo}. Ele traz:
 - tipo_ato, ficha (os dados da empresa e dos sócios, já conferidos pelo escritório) e textos (o texto
   de atos já registrados, numa alteração).
-- modelo: o contrato modelo do escritório em blocos numerados (i), cada um um parágrafo (texto) ou
-  uma tabela (linhas). **texto** é negrito e _texto_ é itálico.
-- base: os blocos da versão atual do contrato, quando é um ajuste (null na primeira versão).
+- modelo: o documento de partida em blocos numerados (i), cada um um parágrafo (texto) ou uma
+  tabela (linhas). **texto** é negrito. Com ajuste false, é o contrato modelo do escritório; com
+  ajuste true, é a versão atual do contrato, já preenchida.
 - pedido: o que o operador pediu agora; historico: os pedidos anteriores, do mais antigo ao mais novo.
 Escreva o contrato completo em "blocos", na ordem:
-- Parta da base, se houver; senão, do modelo. Mantenha a redação, a ordem e a numeração das cláusulas
-  e mude só o necessário para o caso: dados da empresa e dos sócios, quadro societário, cotas,
-  administração e o que o pedido mandar. Num ajuste, mude só o que o pedido pede.
-- origem: o i do bloco DO MODELO de onde o texto veio, ou o do bloco do modelo mais parecido; null
+- Mantenha a redação, a ordem e a numeração das cláusulas do modelo. Com ajuste false, mude só o
+  necessário para o caso: dados da empresa e dos sócios, quadro societário, cotas, administração e o
+  que o pedido mandar. Com ajuste true, mude SÓ o que o pedido pede e repita o resto como está.
+- origem: o i do bloco do modelo de onde o texto veio, ou o do bloco do modelo mais parecido; null
   só para um bloco sem nada parecido no modelo.
 - tipo "paragrafo" com texto, ou "tabela" com linhas (lista de células); mantenha **negrito**.
 - Não deixe lacunas do modelo ("____", "[NOME]", "xxx"): onde falta o dado, escreva [PENDENTE: o que
   falta] e cite em pendencias.
 - Não invente dados que não estão na ficha nem no pedido.
-Em resumo, cada mudança feita em relação à base (ou ao modelo), uma frase cada.
+Em resumo, cada mudança feita em relação ao modelo, uma frase cada.
 """
 
 
@@ -356,7 +356,7 @@ def redigir(corpo: dict, config: Config) -> dict:
         "ficha": corpo.get("ficha") or {},
         "textos": corpo.get("textos") or [],
         "modelo": modelo,
-        "base": corpo.get("base"),
+        "ajuste": bool(corpo.get("ajuste")),
         "pedido": corpo.get("pedido") or "",
         "historico": corpo.get("historico") or [],
     }
@@ -371,14 +371,13 @@ def validar_redacao(corpo) -> dict:
     if tipo not in TIPOS_DE_ATO:
         raise ContextoInvalido(f"tipo_ato inválido (use {', '.join(TIPOS_DE_ATO)})")
     modelo = validar_blocos(corpo.get("modelo"), "modelo")
-    base = validar_blocos(corpo["base"], "base") if corpo.get("base") else None
     if not isinstance(corpo.get("ficha") or {}, dict):
         raise ContextoInvalido("ficha deve ser um objeto")
     textos = corpo.get("textos") or []
     if not isinstance(textos, list):
         raise ContextoInvalido("textos deve ser uma lista")
     historico = [str(h)[:MAX_PEDIDO] for h in (corpo.get("historico") or []) if str(h).strip()][-MAX_HISTORICO:]
-    limpo = {"tipo_ato": tipo, "modelo": modelo, "base": base, "ficha": corpo.get("ficha") or {},
+    limpo = {"tipo_ato": tipo, "modelo": modelo, "ajuste": bool(corpo.get("ajuste")), "ficha": corpo.get("ficha") or {},
              "textos": textos, "pedido": str(corpo.get("pedido") or "")[:MAX_PEDIDO], "historico": historico}
     if len(json.dumps(limpo, ensure_ascii=False).encode("utf-8")) > MAX_CONTEXTO_BYTES:
         raise ContextoInvalido("o pedido excede o tamanho máximo")
