@@ -26,6 +26,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import __version__
 from . import analise as analise_mod
+from . import contratos as contratos_mod
 from .admissao import fluxo as admissao
 from .admissao import informados as informados_admissao
 from .admissao.schema import TIPOS as TIPOS_DOCUMENTO
@@ -81,7 +82,11 @@ executor = ThreadPoolExecutor(max_workers=PARALELO, thread_name_prefix="agy")
 lotes: dict[str, dict] = {}
 admissoes: dict[str, dict] = {}
 analises: dict[str, dict] = {}
+# Leituras e redações de contratos societários (o painel guarda o resultado e apaga daqui).
+contratos: dict[str, dict] = {}
 ANALISE_TTL_S = 30 * 60
+CONTRATO_TTL_S = int(os.environ.get("EXTRATOR_CONTRATO_TTL_MIN", "30")) * 60
+MAX_ARQUIVOS_CONTRATO = int(os.environ.get("EXTRATOR_MAX_ARQUIVOS_CONTRATO", "30"))
 trava = threading.Lock()
 # Pastas do /tmp com uploads que ainda vão ser lidos: a faxina não pode apagá-las.
 pastas_em_uso: set[Path] = set()
@@ -751,3 +756,153 @@ def consultar_analise(id_: str):
             "modelo": reg["modelo"],
             "duracao_s": reg["duracao_s"],
         }
+
+
+# --- contratos societários --------------------------------------------------------
+
+def _publico_contrato(reg: dict) -> dict:
+    return {k: v for k, v in reg.items() if not k.startswith("_")}
+
+
+def _concluir_contrato(cid: str, **campos) -> None:
+    with trava:
+        reg = contratos.get(cid)
+        if reg is not None:
+            reg |= campos | {"concluido_em": time.time()}
+
+
+def _erro_de_contrato(e: Exception) -> str:
+    if isinstance(e, ErroAgy):
+        return f"falha no agy: {e}"
+    if isinstance(e, (PdfInvalido, DocxInvalido, contratos_mod.ContextoInvalido)):
+        return str(e)
+    return "erro interno"
+
+
+def _rodar_leitura_contrato(cid: str, entradas: list[tuple[Path, str]], texto: str | None,
+                            contexto: dict, diretorio: Path) -> None:
+    cfg = config()
+    try:
+        leituras = []
+        for caminho, nome in entradas:
+            try:
+                leituras.append(contratos_mod.ler_documento(caminho, nome, cfg))
+            except ErroAgy as e:
+                if str(e).startswith(DICA_LOGIN):
+                    raise
+                leituras.append({"arquivo": nome, "status": "erro", "erro": _erro_de_contrato(e), "documentos": []})
+            except (PdfInvalido, DocxInvalido) as e:
+                leituras.append({"arquivo": nome, "status": "erro", "erro": str(e), "documentos": []})
+            with trava:
+                contratos[cid]["concluidos"] += 1
+        resultado = contratos_mod.consolidar(contexto["tipo_ato"], texto, leituras, contexto.get("ficha_atual"),
+                                             contexto["catalogo"], cfg)
+        resultado["leituras"] = contratos_mod._sem_texto(leituras)
+        resultado["textos"] = contratos_mod.textos_das_leituras(leituras)
+        _concluir_contrato(cid, status="concluido", resultado=resultado)
+    except Exception as e:  # noqa: BLE001 — só o tipo vai ao log: a mensagem pode ter dado pessoal
+        log.error("contrato %s: leitura falhou (%s)", cid, type(e).__name__)
+        _concluir_contrato(cid, status="erro", erro=_erro_de_contrato(e))
+    finally:
+        with trava:
+            pastas_em_uso.discard(diretorio)
+        shutil.rmtree(diretorio, ignore_errors=True)
+
+
+@app.post("/contratos/leituras", status_code=202, dependencies=[Depends(autenticar)],
+          summary="Lê os documentos de um contrato societário e sugere os modelos (em segundo plano)")
+async def criar_leitura_contrato(arquivos: Arquivos = None,
+                                 texto: Annotated[str | None, Form()] = None,
+                                 contexto: Annotated[str | None, Form(description="JSON: tipo_ato, catalogo, ficha_atual")] = None):
+    arquivos = arquivos or []
+    texto = (texto or "").strip() or None
+    try:
+        ctx = json.loads(contexto or "{}")
+    except ValueError:
+        raise HTTPException(400, "contexto não é um JSON válido") from None
+    if not isinstance(ctx, dict) or ctx.get("tipo_ato") not in contratos_mod.TIPOS_DE_ATO:
+        raise HTTPException(400, f"tipo_ato inválido (use {', '.join(contratos_mod.TIPOS_DE_ATO)})")
+    try:
+        ctx["catalogo"] = contratos_mod.validar_catalogo(ctx.get("catalogo") or [])
+    except contratos_mod.ContextoInvalido as e:
+        raise HTTPException(400, str(e)) from None
+    if ctx.get("ficha_atual") is not None and not isinstance(ctx["ficha_atual"], dict):
+        raise HTTPException(400, "ficha_atual deve ser um objeto")
+    if not arquivos and not texto and not ctx.get("ficha_atual"):
+        raise HTTPException(400, "envie ao menos um arquivo ou o texto")
+    if len(arquivos) > MAX_ARQUIVOS_CONTRATO:
+        raise HTTPException(413, f"no máximo {MAX_ARQUIVOS_CONTRATO} arquivos por envio")
+    if texto and len(texto) > MAX_CARACTERES_TOTAL:
+        raise HTTPException(413, f"texto com mais de {MAX_CARACTERES_TOTAL} caracteres")
+
+    _expirar(contratos, CONTRATO_TTL_S)
+    agendar_faxina()
+    diretorio = Path(tempfile.mkdtemp(prefix="extrator-contrato-"))
+    try:
+        entradas = []
+        for upload in arquivos:
+            caminho = await salvar_upload(upload, diretorio, EXTENSOES_ADMISSAO)
+            entradas.append((caminho, upload.filename or caminho.name))
+    except BaseException:
+        shutil.rmtree(diretorio, ignore_errors=True)
+        raise
+    cid = uuid.uuid4().hex
+    with trava:
+        contratos[cid] = {"id": cid, "tipo": "leitura", "status": "processando", "total": len(entradas),
+                          "concluidos": 0, "resultado": None, "erro": None}
+        pastas_em_uso.add(diretorio)
+    executor.submit(_rodar_leitura_contrato, cid, entradas, texto, ctx, diretorio)
+    return {"id": cid, "total": len(entradas)}
+
+
+def _rodar_redacao_contrato(cid: str, corpo: dict) -> None:
+    cfg = config()
+    try:
+        _concluir_contrato(cid, status="concluido", resultado=contratos_mod.redigir(corpo, cfg))
+    except Exception as e:  # noqa: BLE001
+        log.error("contrato %s: redação falhou (%s)", cid, type(e).__name__)
+        _concluir_contrato(cid, status="erro", erro=_erro_de_contrato(e))
+
+
+@app.post("/contratos/redacoes", status_code=202, dependencies=[Depends(autenticar)],
+          summary="Redige o contrato a partir do modelo, da ficha e do pedido (em segundo plano)")
+def criar_redacao_contrato(corpo: dict = Body(...)):
+    try:
+        limpo = contratos_mod.validar_redacao(corpo)
+    except contratos_mod.ContextoInvalido as e:
+        raise HTTPException(413 if "tamanho" in str(e) else 400, str(e)) from None
+    _expirar(contratos, CONTRATO_TTL_S)
+    agendar_faxina()
+    cid = uuid.uuid4().hex
+    with trava:
+        contratos[cid] = {"id": cid, "tipo": "redacao", "status": "processando", "total": 1,
+                          "concluidos": 0, "resultado": None, "erro": None}
+    executor.submit(_rodar_redacao_contrato, cid, limpo)
+    return {"id": cid}
+
+
+def _contrato(tipo: str, id_: str) -> dict:
+    _expirar(contratos, CONTRATO_TTL_S)
+    with trava:
+        reg = contratos.get(id_)
+    if reg is None or reg["tipo"] != tipo:
+        raise HTTPException(404, "não encontrado (ou expirado, ou apagado)")
+    return reg
+
+
+@app.get("/contratos/leituras/{id_}", dependencies=[Depends(autenticar)], summary="Andamento e resultado da leitura")
+def consultar_leitura_contrato(id_: str):
+    return _publico_contrato(_contrato("leitura", id_))
+
+
+@app.get("/contratos/redacoes/{id_}", dependencies=[Depends(autenticar)], summary="Andamento e resultado da redação")
+def consultar_redacao_contrato(id_: str):
+    return _publico_contrato(_contrato("redacao", id_))
+
+
+@app.delete("/contratos/leituras/{id_}", status_code=204, dependencies=[Depends(autenticar)])
+@app.delete("/contratos/redacoes/{id_}", status_code=204, dependencies=[Depends(autenticar)])
+def apagar_contrato(id_: str):
+    with trava:
+        contratos.pop(id_, None)
+    return Response(status_code=204)
