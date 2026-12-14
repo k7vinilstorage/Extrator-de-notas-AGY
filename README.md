@@ -270,6 +270,10 @@ ficha e as versões, e cada pedido traz tudo o que precisa. O resultado some dep
     onde veio: é por ele que o painel copia a formatação do Word. Origem fora da partida vira
     `null`.
   - Vêm também `resumo` (o que mudou) e `pendencias` (o que ficou como `[PENDENTE: …]`).
+  - Formatação, só quando o pedido manda (0.14.0): `alinhamento` no bloco (`justificado`,
+    `centro`, `esquerda`, `direita`) e `formatacao` (`{fonte, tamanho}` em pontos, de 6 a 36)
+    para o documento todo. Valor fora disso sai. O painel aplica no Word; o resto da formatação é
+    a do modelo.
 - `GET` e `DELETE` em `/contratos/leituras/{id}` e `/contratos/redacoes/{id}`. O `GET` devolve
   `status` (`processando`, `concluido` ou `erro`), `total`, `concluidos`, `resultado` e `erro`.
 

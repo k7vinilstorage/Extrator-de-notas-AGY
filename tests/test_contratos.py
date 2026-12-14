@@ -168,3 +168,18 @@ def test_documento_docx_nao_vai_ao_agy(tmp_path, monkeypatch):
     caminho.write_bytes(_docx("texto"))
     lido = contratos.ler_documento(caminho, "a.docx", Config())
     assert lido["documentos"][0]["texto"] == "texto"
+
+
+def test_redacao_repassa_so_a_formatacao_que_vale():
+    r = contratos.conferir_redacao({
+        "blocos": [{"origem": 0, "tipo": "paragrafo", "texto": "a", "alinhamento": "justificado"},
+                   {"origem": 1, "tipo": "paragrafo", "texto": "b", "alinhamento": "diagonal"},
+                   {"origem": 2, "tipo": "tabela", "linhas": [["x"]], "alinhamento": "centro"}],
+        "formatacao": {"fonte": "Arial", "tamanho": 12}}, MODELO)
+    assert [b.get("alinhamento") for b in r["blocos"]] == ["justificado", None, "centro"]
+    assert r["formatacao"] == {"fonte": "Arial", "tamanho": 12}
+    ruim = contratos.conferir_redacao({"blocos": [{"origem": 0, "tipo": "paragrafo", "texto": "a"}],
+                                       "formatacao": {"fonte": 'Arial"/>', "tamanho": 400}}, MODELO)
+    assert "formatacao" not in ruim and "alinhamento" not in ruim["blocos"][0]
+    assert "alinhamento" in contratos.SCHEMA_REDACAO["properties"]["blocos"]["items"]["properties"]
+    assert "Siga o modelo à risca" in contratos.PROMPT_REDACAO

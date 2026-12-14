@@ -15,6 +15,7 @@ do resultado em memória por algum tempo. Por isso cada pedido traz o que precis
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -105,6 +106,12 @@ SCHEMA_LEITURA = {
     },
 }
 
+# O que a redação pode mudar de formatação, e só quando o pedido mandar: o
+# alinhamento de cada bloco e a fonte e o tamanho do documento. O painel aplica
+# no Word; o resto da formatação é a do modelo, sem exceção.
+ALINHAMENTOS = ("justificado", "centro", "esquerda", "direita")
+_NOME_DE_FONTE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .\-]{0,59}$")
+
 SCHEMA_REDACAO = {
     "type": "object",
     "required": ["blocos", "resumo", "pendencias"],
@@ -114,7 +121,10 @@ SCHEMA_REDACAO = {
             "tipo": {"type": "string", "enum": ["paragrafo", "tabela"]},
             "texto": _TEXTO,
             "linhas": {"type": ["array", "null"], "items": {"type": "array", "items": {"type": "string"}}},
+            "alinhamento": {"type": ["string", "null"], "enum": [*ALINHAMENTOS, None]},
         }}},
+        "formatacao": {"type": ["object", "null"], "properties": {
+            "fonte": {"type": ["string", "null"]}, "tamanho": {"type": ["number", "null"]}}},
         "resumo": {"type": "array", "items": {"type": "string"}},
         "pendencias": {"type": "array", "items": {"type": "string"}},
     },
@@ -179,8 +189,15 @@ Escreva o contrato completo em "blocos", na ordem:
 - origem: o i do bloco do modelo de onde o texto veio, ou o do bloco do modelo mais parecido; null
   só para um bloco sem nada parecido no modelo.
 - tipo "paragrafo" com texto, ou "tabela" com linhas (lista de células); mantenha **negrito**.
+- Siga o modelo à risca: o painel copia a formatação do Word de cada bloco de origem (fonte, tamanho,
+  recuo, numeração). Não acrescente título, numeração, maiúsculas nem negrito que o modelo não tem.
+- Formatação só quando o pedido mandar: em "alinhamento", justificado, centro, esquerda ou direita
+  para os blocos que devem mudar (null nos demais; "justifique o texto" vale para todo bloco de texto
+  corrido, não para títulos centralizados); em "formatacao", a fonte (nome, ex.: "Arial") e o tamanho
+  em pontos do documento todo, ou null. Outra formatação pedida (cor, espaçamento, margem) não é
+  possível: diga em resumo que não foi aplicada.
 - Não deixe lacunas do modelo ("____", "[NOME]", "xxx"): onde falta o dado, escreva [PENDENTE: o que
-  falta] e cite em pendencias.
+  falta] e cite em pendencias. Linhas de assinatura ("______") não são lacunas: mantenha.
 - Não invente dados que não estão na ficha nem no pedido.
 Em resumo, cada mudança feita em relação ao modelo, uma frase cada.
 """
@@ -332,20 +349,40 @@ def conferir_redacao(resultado: dict, modelo: list[dict]) -> dict:
             continue
         origem = b.get("origem")
         origem = origem if isinstance(origem, int) and not isinstance(origem, bool) and origem in validos else None
+        alinhamento = b.get("alinhamento") if b.get("alinhamento") in ALINHAMENTOS else None
+        extra = {"alinhamento": alinhamento} if alinhamento else {}
         if b.get("tipo") == "tabela":
             linhas = [[str(c) for c in linha] for linha in b.get("linhas") or [] if isinstance(linha, list)]
             if linhas:
-                blocos.append({"origem": origem, "tipo": "tabela", "linhas": linhas})
+                blocos.append({"origem": origem, "tipo": "tabela", "linhas": linhas, **extra})
         else:
             texto_bloco = str(b.get("texto") or "")
             if texto_bloco.strip():
-                blocos.append({"origem": origem, "tipo": "paragrafo", "texto": texto_bloco})
+                blocos.append({"origem": origem, "tipo": "paragrafo", "texto": texto_bloco, **extra})
     if not blocos:
         raise ErroAgy("a redação voltou sem nenhum bloco")
     def frases(lista):
         return [" ".join(str(x).split())[:400] for x in lista or [] if str(x).strip()][:40]
-    return {"blocos": blocos, "resumo": frases(resultado.get("resumo")),
-            "pendencias": frases(resultado.get("pendencias"))}
+    saida = {"blocos": blocos, "resumo": frases(resultado.get("resumo")),
+             "pendencias": frases(resultado.get("pendencias"))}
+    formatacao = _formatacao(resultado.get("formatacao"))
+    if formatacao:
+        saida["formatacao"] = formatacao
+    return saida
+
+
+def _formatacao(pedida) -> dict:
+    """Fonte (nome simples) e tamanho (6 a 36 pt) do documento, só o que vale."""
+    if not isinstance(pedida, dict):
+        return {}
+    saida = {}
+    fonte = pedida.get("fonte")
+    if isinstance(fonte, str) and _NOME_DE_FONTE.match(fonte.strip()):
+        saida["fonte"] = fonte.strip()
+    tamanho = pedida.get("tamanho")
+    if isinstance(tamanho, (int, float)) and not isinstance(tamanho, bool) and 6 <= tamanho <= 36:
+        saida["tamanho"] = tamanho
+    return saida
 
 
 def redigir(corpo: dict, config: Config) -> dict:
