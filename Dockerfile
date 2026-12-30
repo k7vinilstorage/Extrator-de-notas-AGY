@@ -5,9 +5,9 @@ ENV PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
-    PATH=/opt/venv/bin:$PATH \
-    # O binário fica em /usr/local/bin, que o usuário app não pode alterar;
-    # para atualizar o agy, reconstrua a imagem.
+    # O agy fica em /usr/local/bin (build com AGY=sim) ou na home, baixado pelo instalar-agy.
+    PATH=/opt/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:/home/app/.local/bin \
+    # Só o instalar-agy (ou um build novo) troca a versão do agy.
     AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     # Faxina do /tmp e dos restos do agy (veja faxina.py); fora do Docker fica desligada.
     EXTRATOR_FAXINA=1
@@ -16,11 +16,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# agy pelo instalador oficial (baixa a versão mais recente e confere o SHA-512)
-RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/install.sh \
-    && HOME=/tmp/agy-home bash /tmp/install.sh --dir /usr/local/bin \
-    && rm -rf /tmp/install.sh /tmp/agy-home \
-    && test -x /usr/local/bin/agy
+# O agy é proprietário do Google e não pode ser redistribuído. Por isso a imagem nasce SEM
+# ele: AGY=sim (o do compose.yaml) é só para quem constrói e usa no próprio servidor. A
+# imagem que vai para terceiros o baixa depois, no servidor deles, com `instalar-agy`.
+ARG AGY=nao
+COPY instalar-agy /usr/local/bin/instalar-agy
+RUN if [ "$AGY" = "sim" ]; then instalar-agy /usr/local/bin; fi
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.3 /uv /usr/local/bin/uv
 

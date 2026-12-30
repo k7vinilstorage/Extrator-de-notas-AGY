@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 import pytest
+from pathlib import Path
 
 from extrator_agy.agy import ErroAgy, consultar_limites, extrair, rodar_agy, transcrever
 from extrator_agy.schema import NOTA
@@ -116,3 +117,12 @@ def test_extrair_continua_igual(agy_que_anota, tmp_path):
     prompt = "\n".join(linhas[linhas.index("--print") + 1:linhas.index("--add-dir")])
     assert "/documento-1.png, /" in prompt and "combustivel" in prompt and "1" * 44 in prompt
     assert json.loads(linhas[linhas.index("--json-schema") + 1]) == NOTA
+
+
+def test_imagem_para_terceiros_nasce_sem_o_agy():
+    """O agy é proprietário: só entra com AGY=sim, e o padrão do Dockerfile é não."""
+    raiz = Path(__file__).resolve().parent.parent
+    dockerfile = (raiz / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG AGY=nao\n" in dockerfile
+    assert "antigravity.google" not in dockerfile, "quem baixa é o instalar-agy, e só com AGY=sim"
+    assert 'if [ "$AGY" = "sim" ]; then instalar-agy /usr/local/bin; fi' in dockerfile

@@ -1,6 +1,10 @@
 services:
   extrator:
-    build: .
+    build:
+      context: .
+      args:
+        # Uso próprio. Imagem para terceiros: `docker build .`, sem este argumento.
+        AGY: sim
     image: extrator-agy
     init: true
     env_file: .env

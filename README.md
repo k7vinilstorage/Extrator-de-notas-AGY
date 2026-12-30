@@ -75,6 +75,17 @@ use `/logout` dentro do agy.
 
 Para atualizar o agy, reconstrua a imagem sem cache: `docker compose build --no-cache`.
 
+### Imagem para terceiros
+
+O `agy` é proprietário do Google e não pode ser redistribuído. O `compose.yaml` constrói com
+`AGY=sim`, para uso no próprio servidor. A imagem que vai para outra pessoa sai de `docker build .`,
+sem o argumento, e portanto sem o `agy`; quem a recebe aceita os termos do Google e roda uma vez
+(e de novo para atualizar):
+
+```sh
+docker compose exec extrator instalar-agy    # baixa do Google para o volume da home
+```
+
 ### Configuração (`.env`)
 
 | Variável | Padrão | Descrição |
