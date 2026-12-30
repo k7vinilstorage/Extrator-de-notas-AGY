@@ -1,0 +1,20 @@
+#!/bin/bash
+# Baixa o agy (Google Antigravity CLI) pelo instalador oficial, que confere o SHA-512.
+#
+# O agy é proprietário do Google e não pode ser redistribuído: imagem que sai daqui
+# para terceiros não o leva (build sem `AGY=sim`). Quem a recebe roda este comando no
+# próprio servidor, depois de aceitar os termos do Google; o binário fica na home, que
+# é um volume. Rodar de novo atualiza. Falhou no meio, o que estava instalado fica.
+set -euo pipefail
+
+destino="${1:-$HOME/.local/bin}"
+mkdir -p "$destino"
+trabalho="$(mktemp -d "$destino/.agy-XXXXXX")"
+trap 'rm -rf "$trabalho"' EXIT
+
+curl -fsSL --retry 3 --max-time 60 https://antigravity.google/cli/install.sh -o "$trabalho/install.sh"
+HOME="$trabalho" bash "$trabalho/install.sh" --dir "$trabalho/bin" >&2
+test -x "$trabalho/bin/agy"
+# mv dentro do mesmo volume: troca de uma vez, mesmo com o agy em uso.
+mv -f "$trabalho/bin/agy" "$destino/agy"
+"$destino/agy" --version
